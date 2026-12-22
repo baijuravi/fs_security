@@ -1,0 +1,4 @@
+Powershell as admin:
+
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+.\security.ps1 "Baiju Ravi" "EMP001" "baiju.ravi"
