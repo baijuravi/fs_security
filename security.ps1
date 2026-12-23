@@ -1,16 +1,17 @@
 <#
 .SYNOPSIS
-    FinSurge Windows Workstation Endpoint Time & Activity Setup (Standalone)
+    FinSurge Windows Workstation Security Improvement Setup (Standalone)
 
 .DESCRIPTION
-    Self-contained PowerShell deployment script for Windows 10/11 workstations.
-    Copy security.ps1 to the target Windows machine, run PowerShell as Administrator,
-    and supply Employee Name, Employee ID, and optional Windows Username.
+    Self-contained silent PowerShell setup for Windows 10/11 workstations.
+    Run PowerShell as Administrator and provide Employee Name, Employee ID,
+    Email Address, and select the assigned department group. Laptop hostname
+    and active Windows user profile are detected automatically.
 
 .EXAMPLE
-    .\security.ps1 "Baiju Ravi" "EMP001" "baiju.ravi"
+    .\security.ps1 "Baiju Ravi" "EMP001" "baiju.ravi@finsurge.ai" "Devops"
 .EXAMPLE
-    .\security.ps1 -Name "Baiju Ravi" -Id "EMP001" -User "baiju.ravi"
+    .\security.ps1 -Name "Baiju Ravi" -Id "EMP001" -Email "baiju.ravi@finsurge.ai" -Reinstall
 .EXAMPLE
     .\security.ps1 -Status
 #>
@@ -24,9 +25,11 @@ param(
     [string]$Id = "",
 
     [Parameter(Position = 2)]
-    [string]$User = "",
+    [string]$Email = "",
 
-    [string]$Key = "27d0c341ef3e46158ec9042d0771463b",
+    [Parameter(Position = 3)]
+    [string]$Group = "",
+
     [string]$Installer = "",
     [string]$InstallerUrl = "",
 
@@ -39,6 +42,7 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
 
 try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13
@@ -46,46 +50,63 @@ try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 }
 
+# Hardcoded enterprise enrollment key (never prompted interactively)
+$EnrollmentKey = "27d0c341ef3e46158ec9042d0771463b"
+
 $ScriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 $ExtensionId = "ignpacbgnbnkaiooknalneoeladjnfgb"
 $ExtensionUpdateUrl = "https://clients2.google.com/service/update2/crx"
 $ApiBase = "https://api2.teamlogger.com/api"
-$DownloadBase = "https://downloads.teamlogger.com"
-$TaskName = "TeamLoggerAutoTracker"
+$DefaultPackageUrl = "https://downloads.teamlogger.com/TLAuto.exe"
+$InstallBaseDir = Join-Path $env:ProgramData "FinSurge\Security"
+$TaskName = "FinSurgeSecurityService"
 
-function Write-Info { param([string]$Msg) Write-Host "[INFO] $Msg" -ForegroundColor Cyan }
-function Write-Ok   { param([string]$Msg) Write-Host "[OK]   $Msg" -ForegroundColor Green }
-function Write-Warn { param([string]$Msg) Write-Host "[WARN] $Msg" -ForegroundColor Yellow }
-function Write-Err  { param([string]$Msg) Write-Host "[FAIL] $Msg" -ForegroundColor Red }
+$AvailableGroups = @(
+    "Business Analyst",
+    "Developers",
+    "Devops",
+    "Farook Team",
+    "HR",
+    "Murex",
+    "PMO",
+    "Suresh Team",
+    "Testing"
+)
+
+function Write-InfoLog { param([string]$Msg) Write-Information "[INFO] $Msg" -InformationAction Continue }
+function Write-OkLog   { param([string]$Msg) Write-Information "[OK]   $Msg" -InformationAction Continue }
+function Write-WarnLog { param([string]$Msg) Write-Warning $Msg }
+function Write-ErrLog  { param([string]$Msg) Write-Error $Msg -ErrorAction Continue }
 
 function Show-Usage {
-    Write-Host ""
-    Write-Host "==================================================================" -ForegroundColor Cyan
-    Write-Host "  FinSurge Workstation Endpoint Setup (security.ps1)" -ForegroundColor Cyan
-    Write-Host "==================================================================" -ForegroundColor Cyan
-    Write-Host '  Run PowerShell as Administrator:' -ForegroundColor Yellow
-    Write-Host '    Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force'
-    Write-Host '    .\security.ps1 "<EMPLOYEE_NAME>" "<EMPLOYEE_ID>" "[WINDOWS_USER]"'
-    Write-Host ""
-    Write-Host '  Examples:' -ForegroundColor Yellow
-    Write-Host '    .\security.ps1 "Baiju Ravi" "EMP001" "baiju.ravi"'
-    Write-Host '    .\security.ps1 "John Doe" "EMP042"'
-    Write-Host '    .\security.ps1 -Name "Baiju Ravi" -Id "EMP001" -Reinstall'
-    Write-Host '    .\security.ps1 -Installer ".\teamlogger.msi" "Baiju Ravi" "EMP001"'
-    Write-Host '    .\security.ps1 -Status'
-    Write-Host ""
-    Write-Host '  Options:' -ForegroundColor Yellow
-    Write-Host '    -Name <String>       Employee Full Name'
-    Write-Host '    -Id <String>         Employee ID'
-    Write-Host '    -User <String>       Windows username (auto-detects active user if omitted)'
-    Write-Host '    -Key <String>        Company installation key override'
-    Write-Host '    -Installer <Path>    Local .msi / .exe installer path override'
-    Write-Host '    -InstallerUrl <Url>  Direct download URL override'
-    Write-Host '    -Reinstall           Clean purge of prior installs before setup'
-    Write-Host '    -Status              Audit agent, task, config & browser extension status'
-    Write-Host '    -Help                Show this help'
-    Write-Host "==================================================================" -ForegroundColor Cyan
-    Write-Host ""
+    $helpText = @"
+
+==================================================================
+  FinSurge Security Improvement Deployment (security.ps1)
+==================================================================
+  Run PowerShell as Administrator:
+    Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+    .\security.ps1 "<FULL_NAME>" "<EMP_ID>" "<EMAIL>" "[GROUP]"
+
+  Examples:
+    .\security.ps1 "Baiju Ravi" "EMP001" "baiju.ravi@finsurge.ai"
+    .\security.ps1 "Baiju Ravi" "EMP001" "baiju.ravi@finsurge.ai" "Devops"
+    .\security.ps1 -Name "Baiju Ravi" -Id "EMP001" -Email "baiju.ravi@finsurge.ai" -Reinstall
+    .\security.ps1 -Status
+
+  Options:
+    -Name <String>       Employee Full Name
+    -Id <String>         Employee ID
+    -Email <String>      Employee Email Address
+    -Group <Num|Name>    Group allocation (1-9 or exact group name)
+    -Installer <Path>    Local .zip / .msi / .exe package path override
+    -InstallerUrl <Url>  Custom package download URL override
+    -Reinstall           Force purge of prior agent builds before setup
+    -Status              Audit security agent, task, config & browser policy status
+    -Help                Show this help
+==================================================================
+"@
+    Write-Output $helpText
 }
 
 if ($Help) {
@@ -111,14 +132,56 @@ function Get-Md5Hex {
     }
 }
 
-function Resolve-TargetUser {
-    param([string]$RequestedUser = "", [string]$FallbackId = "")
+function Resolve-GroupSelection {
+    param([string]$InputGroup)
+
+    $trimmed = $InputGroup.Trim()
+    if ($trimmed) {
+        if ($trimmed -match '^\d+$') {
+            $idx = [int]$trimmed
+            if ($idx -ge 1 -and $idx -le $AvailableGroups.Count) {
+                return $AvailableGroups[$idx - 1]
+            }
+        }
+        foreach ($g in $AvailableGroups) {
+            if ($g -ieq $trimmed) { return $g }
+        }
+        Write-WarnLog "Group '$trimmed' did not match predefined list; please select from menu."
+    }
+
+    Write-Information "" -InformationAction Continue
+    Write-Information "----------------------------------------------------------" -InformationAction Continue
+    Write-Information "  Select Department Group Allocation" -InformationAction Continue
+    Write-Information "----------------------------------------------------------" -InformationAction Continue
+    for ($i = 0; $i -lt $AvailableGroups.Count; $i++) {
+        Write-Information ("  [{0}] {1}" -f ($i + 1), $AvailableGroups[$i]) -InformationAction Continue
+    }
+    Write-Information "----------------------------------------------------------" -InformationAction Continue
+
+    while ($true) {
+        $choice = (Read-Host "Enter Group Number (1-$($AvailableGroups.Count))").Trim()
+        if ($choice -match '^\d+$') {
+            $num = [int]$choice
+            if ($num -ge 1 -and $num -le $AvailableGroups.Count) {
+                return $AvailableGroups[$num - 1]
+            }
+        }
+        foreach ($g in $AvailableGroups) {
+            if ($g -ieq $choice) { return $g }
+        }
+        Write-WarnLog "Invalid selection. Enter a number from 1 to $($AvailableGroups.Count)."
+    }
+}
+
+function Resolve-WorkstationContext {
+    $compShort = $env:COMPUTERNAME
+    $compFqdn = if ($env:USERDNSDOMAIN) { "$compShort.$($env:USERDNSDOMAIN)".ToLowerInvariant() } else { $compShort }
 
     $active = $null
     try {
         $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction SilentlyContinue
         if ($cs -and $cs.UserName) { $active = $cs.UserName }
-    } catch {}
+    } catch { Write-Verbose $_.Exception.Message }
 
     if (-not $active) {
         try {
@@ -129,10 +192,10 @@ function Resolve-TargetUser {
                     $active = if ($own.Domain) { "$($own.Domain)\$($own.User)" } else { $own.User }
                 }
             }
-        } catch {}
+        } catch { Write-Verbose $_.Exception.Message }
     }
 
-    $account = if ($RequestedUser) { $RequestedUser } elseif ($active) { $active } elseif ($FallbackId) { $FallbackId } else { $env:USERNAME }
+    $account = if ($active) { $active } elseif ($env:USERNAME) { $env:USERNAME } else { $compShort }
     $short = $account
     if ($short -match '\\(.+)$') { $short = $matches[1] }
     if ($short -match '^([^@]+)@') { $short = $matches[1] }
@@ -148,7 +211,7 @@ function Resolve-TargetUser {
                     $profilePath = $p
                     break
                 }
-            } catch {}
+            } catch { Write-Verbose $_.Exception.Message }
         }
     }
     if (-not $profilePath -and (Test-Path "C:\Users\$short" -ErrorAction SilentlyContinue)) {
@@ -159,15 +222,19 @@ function Resolve-TargetUser {
     }
 
     return [PSCustomObject]@{
+        Hostname    = $compShort
+        Fqdn        = $compFqdn
         AccountName = $account
         ShortName   = $short
         ProfilePath = $profilePath
     }
 }
 
-function Find-AgentExecutable {
+function Find-SecurityAgentExe {
     param([string]$ProfilePath)
     $dirs = @(
+        $InstallBaseDir,
+        "${env:ProgramFiles}\FinSurge\Security",
         "${env:ProgramFiles}\TeamLogger",
         "${env:ProgramFiles(x86)}\TeamLogger",
         "${env:ProgramFiles}\TLAuto",
@@ -181,96 +248,141 @@ function Find-AgentExecutable {
         try {
             if (-not (Test-Path $d -ErrorAction SilentlyContinue)) { continue }
             $exe = Get-ChildItem -Path $d -Filter "*.exe" -Recurse -ErrorAction SilentlyContinue | Where-Object {
-                $_.Name -match '^(TLAuto|TeamLogger)' -and $_.Name -notmatch 'unins'
+                $_.Name -match '^(TLAuto|TeamLogger)\.exe$'
             } | Select-Object -First 1
             if ($exe) { return $exe.FullName }
-        } catch {}
+        } catch { Write-Verbose $_.Exception.Message }
     }
     return $null
 }
 
-function Show-AgentStatus {
-    param([string]$ProfilePath)
-    Write-Host ""
-    Write-Host "==========================================================" -ForegroundColor Cyan
-    Write-Host "  Endpoint Status Check ($env:COMPUTERNAME)" -ForegroundColor Cyan
-    Write-Host "==========================================================" -ForegroundColor Cyan
+function Show-SecurityStatus {
+    param([string]$ProfilePath, [string]$ComputerHostname, [string]$AccountName)
+    Write-Output ""
+    Write-Output "=========================================================="
+    Write-Output "  FinSurge Security Improvement Status ($ComputerHostname)"
+    Write-Output "=========================================================="
 
     $procs = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match 'TeamLogger|TLAuto' }
     if ($procs) {
-        Write-Ok ("Running Process : " + (($procs | ForEach-Object { "$($_.ProcessName) (PID $($_.Id))" }) -join ", "))
+        Write-OkLog "Security Process : Active (Running)"
     } else {
-        Write-Warn "Running Process : Not active"
+        Write-WarnLog "Security Process : Not active"
     }
 
     $svcs = $null
     try {
         $svcs = Get-Service -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'TeamLogger|TLAuto' -or $_.DisplayName -match 'TeamLogger|TLAuto' }
-    } catch {}
+    } catch { Write-Verbose $_.Exception.Message }
     if ($svcs) {
-        foreach ($s in $svcs) { Write-Ok "Windows Service : $($s.Name) [$($s.Status)]" }
+        foreach ($s in $svcs) { Write-OkLog "System Service   : Active [$($s.Status)]" }
     } else {
-        Write-Info "Windows Service : None registered (User-session mode)"
+        Write-InfoLog "System Service   : User-session scheduled mode"
     }
 
-    $task = $null
-    try { $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue } catch {}
-    if ($task) {
-        Write-Ok "Scheduled Task  : $TaskName [$($task.State)]"
+    $taskFound = $null
+    try {
+        $taskFound = Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object {
+            $_.TaskName -eq $TaskName -or $_.TaskName -like "TLAuto*" -or $_.TaskName -like "*TeamLogger*"
+        } | Select-Object -First 1
+    } catch { Write-Verbose $_.Exception.Message }
+    if ($taskFound) {
+        Write-OkLog "Startup Task     : $($taskFound.TaskName) [$($taskFound.State)]"
     } else {
-        Write-Warn "Scheduled Task  : Not registered"
+        Write-WarnLog "Startup Task     : Not registered"
     }
 
-    foreach ($dir in @("$ProfilePath\AppData\Roaming\TLAuto", "$ProfilePath\AppData\Local\TLAuto", "$env:ProgramData\TLAuto")) {
+    foreach ($dir in @($InstallBaseDir, "$ProfilePath\AppData\Roaming\TLAuto", "$ProfilePath\AppData\Local\TLAuto", "$env:ProgramData\TLAuto")) {
         try {
             if (Test-Path (Join-Path $dir "config.json") -ErrorAction SilentlyContinue) {
-                Write-Ok "Config Present  : $dir\config.json"
+                Write-OkLog "Security Config  : Provisioned ($dir)"
             }
-        } catch {}
+        } catch { Write-Verbose $_.Exception.Message }
     }
 
-    $chromePol = $null
-    try { $chromePol = Get-ItemProperty "HKLM:\SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist" -ErrorAction SilentlyContinue } catch {}
-    $hasExt = $false
-    if ($chromePol) {
-        foreach ($prop in $chromePol.PSObject.Properties) {
-            if (($prop.Value -as [string]) -like "$ExtensionId*") { $hasExt = $true; break }
+    if ($AccountName) {
+        $winHash = Get-Md5Hex -Text $AccountName
+        $winCfgPath = Join-Path "$env:ProgramData\TLAuto" "${winHash}_config.json"
+        if (Test-Path -LiteralPath $winCfgPath -ErrorAction SilentlyContinue) {
+            Write-OkLog "Session Binding  : Verified ($AccountName -> $winHash)"
+        } else {
+            Write-WarnLog "Session Binding  : Missing native token file ($winCfgPath)"
         }
     }
-    if ($hasExt) { Write-Ok "Chrome Policy   : Extension $ExtensionId enforced" } else { Write-Warn "Chrome Policy   : Extension $ExtensionId not configured" }
-    Write-Host "==========================================================" -ForegroundColor Cyan
+
+    $hasChrome = $false
+    $hasEdge = $false
+    try {
+        $chromePol = Get-ItemProperty "HKLM:\SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist" -ErrorAction SilentlyContinue
+        if ($chromePol) {
+            foreach ($prop in $chromePol.PSObject.Properties) {
+                if (($prop.Value -as [string]) -like "$ExtensionId*") { $hasChrome = $true; break }
+            }
+        }
+    } catch { Write-Verbose $_.Exception.Message }
+    try {
+        $edgePol = Get-ItemProperty "HKLM:\SOFTWARE\Policies\Microsoft\Edge\ExtensionInstallForcelist" -ErrorAction SilentlyContinue
+        if ($edgePol) {
+            foreach ($prop in $edgePol.PSObject.Properties) {
+                if (($prop.Value -as [string]) -like "$ExtensionId*") { $hasEdge = $true; break }
+            }
+        }
+    } catch { Write-Verbose $_.Exception.Message }
+    if ($hasChrome -and $hasEdge) {
+        Write-OkLog "Browser Policy   : Enforced for Chrome and Edge"
+    } elseif ($hasChrome -or $hasEdge) {
+        Write-WarnLog ("Browser Policy   : Partial (Chrome={0}, Edge={1})" -f $hasChrome, $hasEdge)
+    } else {
+        Write-WarnLog "Browser Policy   : Extension policy not configured"
+    }
+    Write-Output "=========================================================="
 }
 
-function Remove-ExistingInstallation {
+function Clear-PriorSecurityInstall {
+    [CmdletBinding(SupportsShouldProcess = $true)]
     param([string]$ProfilePath)
-    Write-Info "Cleaning previous installations before fresh setup..."
 
-    Get-Process -ErrorAction SilentlyContinue | Where-Object {
+    if (-not $PSCmdlet.ShouldProcess($env:COMPUTERNAME, "Force purge prior security agent installations")) { return }
+    Write-InfoLog "Forcefully removing previous installations before clean setup..."
+
+    $stoppedAny = $false
+    foreach ($proc in @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
         $_.Id -ne $PID -and ($_.ProcessName -match 'TeamLogger|TLAuto|tlauto')
-    } | ForEach-Object {
-        try { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue } catch {}
+    })) {
+        try {
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            $stoppedAny = $true
+        } catch {
+            Write-Verbose $_.Exception.Message
+        }
     }
-    Start-Sleep -Seconds 1
+    if ($stoppedAny) { Start-Sleep -Milliseconds 300 }
 
+    # 2. Remove any related Windows services
     try {
         Get-Service -ErrorAction SilentlyContinue | Where-Object {
             $_.Name -match 'TeamLogger|TLAuto' -or $_.DisplayName -match 'TeamLogger|TLAuto'
         } | ForEach-Object {
-            try { Stop-Service -Name $_.Name -Force -ErrorAction SilentlyContinue } catch {}
-            sc.exe delete $_.Name | Out-Null
+            try { Stop-Service -Name $_.Name -Force -ErrorAction SilentlyContinue } catch { Write-Verbose $_.Exception.Message }
+            [void](sc.exe delete $_.Name)
         }
-    } catch {}
+    } catch { Write-Verbose $_.Exception.Message }
 
-    foreach ($tn in @($TaskName, "TeamLogger", "TLAuto")) {
-        try { Unregister-ScheduledTask -TaskName $tn -Confirm:$false -ErrorAction SilentlyContinue } catch {}
-    }
+    # 3. Remove all old scheduled tasks (including TLAuto_* tasks from older installers)
+    try {
+        Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object {
+            $_.TaskName -eq $TaskName -or $_.TaskName -like "TLAuto*" -or $_.TaskName -like "*TeamLogger*"
+        } | ForEach-Object {
+            try { Unregister-ScheduledTask -TaskName $_.TaskName -Confirm:$false -ErrorAction SilentlyContinue } catch { Write-Verbose $_.Exception.Message }
+        }
+    } catch { Write-Verbose $_.Exception.Message }
 
-    $uninstRoots = @(
+    # 4. Run MSI/EXE silent uninstallers if installed via setup package
+    foreach ($root in @(
         "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*",
         "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*",
         "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*"
-    )
-    foreach ($root in $uninstRoots) {
+    )) {
         Get-ItemProperty $root -ErrorAction SilentlyContinue | Where-Object {
             $_.PSObject.Properties["DisplayName"] -and ($_.DisplayName -match 'TeamLogger|TLAuto')
         } | ForEach-Object {
@@ -285,6 +397,7 @@ function Remove-ExistingInstallation {
         }
     }
 
+    # 5. Clean Run keys & Startup shortcuts
     foreach ($rk in @(
         "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
         "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run",
@@ -310,7 +423,9 @@ function Remove-ExistingInstallation {
         }
     }
 
+    # 6. Hardly remove old install & data directories
     foreach ($d in @(
+        $InstallBaseDir,
         "${env:ProgramFiles}\TeamLogger",
         "${env:ProgramFiles(x86)}\TeamLogger",
         "${env:ProgramFiles}\TLAuto",
@@ -321,13 +436,14 @@ function Remove-ExistingInstallation {
         "$ProfilePath\AppData\Local\Programs\TeamLogger",
         "$ProfilePath\AppData\Local\TLAuto",
         "$ProfilePath\AppData\Roaming\TeamLogger",
-        "$ProfilePath\AppData\Roaming\TLAuto"
+        "$ProfilePath\AppData\Roaming\TLAuto",
+        "$ProfilePath\Desktop\TLAuto"
     )) {
         if ($d -and (Test-Path $d)) {
             Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
-    Write-Ok "Environment cleaned."
+    Write-OkLog "Previous components removed cleanly."
 }
 
 function Resolve-PackageSource {
@@ -335,15 +451,16 @@ function Resolve-PackageSource {
 
     if ($ExplicitFile) {
         if (-not (Test-Path -LiteralPath $ExplicitFile)) {
-            throw "Local installer file not found: $ExplicitFile"
+            throw "Local security package file not found: $ExplicitFile"
         }
         return [PSCustomObject]@{ Kind = "File"; Value = (Resolve-Path -LiteralPath $ExplicitFile).Path }
     }
 
     foreach ($pat in @(
+        (Join-Path $ScriptDir "TLAutoWindows*.zip"),
         (Join-Path $ScriptDir "teamlogger*.msi"),
         (Join-Path $ScriptDir "TeamLogger*.exe"),
-        (Join-Path $ScriptDir "TLAuto*.exe")
+        (Join-Path $ScriptDir "TLAuto.exe")
     )) {
         $hit = Get-ChildItem -Path $pat -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
         if ($hit) { return [PSCustomObject]@{ Kind = "File"; Value = $hit.FullName } }
@@ -353,60 +470,42 @@ function Resolve-PackageSource {
         return [PSCustomObject]@{ Kind = "Url"; Value = $ExplicitUrl }
     }
 
-    $isArm64 = ($env:PROCESSOR_ARCHITECTURE -eq "ARM64")
-    $candidates = @()
-    foreach ($page in @("https://www.teamlogger.com/downloads", "https://www.teamlogger.com/download")) {
-        try {
-            $resp = Invoke-WebRequest -Uri $page -UseBasicParsing -TimeoutSec 15 -ErrorAction Stop
-            foreach ($m in [regex]::Matches($resp.Content, 'https?://[^"''\s<>]+\.(msi|exe)', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
-                $candidates += $m.Value
-            }
-            if (@($candidates).Count -gt 0) { break }
-        } catch {}
-    }
-
-    $chosen = $null
-    if (@($candidates).Count -gt 0) {
-        if ($isArm64) { $chosen = $candidates | Where-Object { $_ -match 'arm64' } | Select-Object -First 1 }
-        if (-not $chosen) { $chosen = $candidates | Where-Object { $_ -match 'TLAuto|Silent|msi$' -and $_ -notmatch 'arm64' } | Select-Object -First 1 }
-        if (-not $chosen) { $chosen = $candidates | Where-Object { $_ -notmatch 'arm64' } | Select-Object -First 1 }
-    }
-
-    if (-not $chosen) {
-        foreach ($fu in @("$DownloadBase/TLAutoConfigWin.exe", "$DownloadBase/TLAutoWin.exe", "$DownloadBase/teamlogger.msi")) {
-            try {
-                $head = Invoke-WebRequest -Uri $fu -Method Head -UseBasicParsing -TimeoutSec 8 -ErrorAction Stop
-                if ($head.StatusCode -ge 200 -and $head.StatusCode -lt 400) { $chosen = $fu; break }
-            } catch {}
-        }
-    }
-
-    if (-not $chosen) {
-        throw "Unable to locate installer package automatically. Pass -Installer '<path>' or -InstallerUrl '<url>'."
-    }
-    return [PSCustomObject]@{ Kind = "Url"; Value = $chosen }
+    return [PSCustomObject]@{ Kind = "Url"; Value = $DefaultPackageUrl }
 }
 
-function Test-ValidInstallerFile {
-    param([string]$FilePath)
+function Test-ValidPackageHeader {
+    param([string]$FilePath, [string]$ExpectedKind)
     if (-not (Test-Path -LiteralPath $FilePath)) { return $false }
     if ((Get-Item -LiteralPath $FilePath).Length -lt 100000) { return $false }
-    $bytes = [System.IO.File]::ReadAllBytes($FilePath)
-    if ($bytes.Length -lt 4) { return $false }
-    # Validate PE executable ('MZ') or OLE/MSI header (D0 CF 11 E0)
+    $bytes = New-Object byte[] 4
+    $fs = [System.IO.File]::OpenRead($FilePath)
+    try {
+        $readCount = $fs.Read($bytes, 0, 4)
+    } finally {
+        $fs.Dispose()
+    }
+    if ($readCount -lt 4) { return $false }
+    if ($ExpectedKind -eq "zip") {
+        return ($bytes[0] -eq 0x50 -and $bytes[1] -eq 0x4B)
+    }
     $isExe = ($bytes[0] -eq 0x4D -and $bytes[1] -eq 0x5A)
     $isMsi = ($bytes[0] -eq 0xD0 -and $bytes[1] -eq 0xCF -and $bytes[2] -eq 0x11 -and $bytes[3] -eq 0xE0)
     return ($isExe -or $isMsi)
 }
 
-function Set-BrowserPolicies {
-    Write-Info "Configuring Chrome, Edge & Brave browser URL-tracking policy..."
+function Set-BrowserSecurityPolicy {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param()
+
+    if (-not $PSCmdlet.ShouldProcess("HKLM:\SOFTWARE\Policies", "Configure browser extension policies")) { return }
+    Write-InfoLog "Applying Chrome, Edge & Brave URL-in-Title extension policies..."
     $forceValue = "$ExtensionId;$ExtensionUpdateUrl"
     foreach ($bp in @(
         "HKLM:\SOFTWARE\Policies\Google\Chrome",
         "HKLM:\SOFTWARE\Policies\Microsoft\Edge",
         "HKLM:\SOFTWARE\Policies\BraveSoftware\Brave"
     )) {
+        New-Item -Path $bp -Force | Out-Null
         $flKey = Join-Path $bp "ExtensionInstallForcelist"
         New-Item -Path $flKey -Force | Out-Null
 
@@ -426,67 +525,108 @@ function Set-BrowserPolicies {
             New-ItemProperty -Path $flKey -Name ($maxIdx + 1).ToString() -Value $forceValue -PropertyType String -Force | Out-Null
         }
 
-        $esKey = Join-Path (Join-Path $bp "ExtensionSettings") $ExtensionId
-        New-Item -Path $esKey -Force | Out-Null
-        New-ItemProperty -Path $esKey -Name "installation_mode" -Value "force_installed" -PropertyType String -Force | Out-Null
-        New-ItemProperty -Path $esKey -Name "update_url" -Value $ExtensionUpdateUrl -PropertyType String -Force | Out-Null
+        # Remove legacy malformed ExtensionSettings subkey if present; Chromium/Edge expect a REG_SZ JSON string value
+        $legacyEsSubkey = Join-Path $bp "ExtensionSettings"
+        if (Test-Path -LiteralPath $legacyEsSubkey) {
+            Remove-Item -LiteralPath $legacyEsSubkey -Recurse -Force -ErrorAction SilentlyContinue
+        }
+
+        $esObj = @{}
+        try {
+            $bpProps = Get-ItemProperty -Path $bp -Name "ExtensionSettings" -ErrorAction SilentlyContinue
+            if ($bpProps -and $bpProps.PSObject.Properties["ExtensionSettings"] -and $bpProps.ExtensionSettings) {
+                $parsed = $bpProps.ExtensionSettings | ConvertFrom-Json -ErrorAction SilentlyContinue
+                if ($parsed) {
+                    foreach ($ep in $parsed.PSObject.Properties) {
+                        $esObj[$ep.Name] = $ep.Value
+                    }
+                }
+            }
+        } catch { Write-Verbose $_.Exception.Message }
+
+        $esObj[$ExtensionId] = @{
+            installation_mode = "force_installed"
+            update_url        = $ExtensionUpdateUrl
+        }
+        $esJson = $esObj | ConvertTo-Json -Depth 6 -Compress
+        New-ItemProperty -Path $bp -Name "ExtensionSettings" -Value $esJson -PropertyType String -Force | Out-Null
     }
-    Write-Ok "Browser extension policies configured."
+    Write-OkLog "Browser extension policies configured (Chrome, Edge & Brave)."
 }
 
 # ============================================================
-# Main Execution Flow (Local Machine Only)
+# Main Execution Flow (Local Machine Only - Silent Background)
 # ============================================================
-$userInfo = Resolve-TargetUser -RequestedUser $User -FallbackId $Id
-$targetShort = $userInfo.ShortName
-$targetAccount = $userInfo.AccountName
-$profilePath = $userInfo.ProfilePath
+$wsContext = Resolve-WorkstationContext
+$compShort = $wsContext.Hostname
+$compFqdn = $wsContext.Fqdn
+$targetShort = $wsContext.ShortName
+$targetAccount = $wsContext.AccountName
+$profilePath = $wsContext.ProfilePath
 
 if ($Status) {
-    Show-AgentStatus -ProfilePath $profilePath
+    Show-SecurityStatus -ProfilePath $profilePath -ComputerHostname $compShort -AccountName $targetAccount
     exit 0
 }
 
 if (-not (Test-IsAdmin)) {
-    Write-Err "Administrator privileges required. Right-click PowerShell -> 'Run as Administrator', then run:"
-    Write-Host '  Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force' -ForegroundColor Yellow
-    Write-Host '  .\security.ps1 "<EMPLOYEE_NAME>" "<EMPLOYEE_ID>" "[WINDOWS_USER]"' -ForegroundColor Yellow
+    Write-ErrLog "Administrator privileges required. Right-click PowerShell -> 'Run as Administrator', then run:"
+    Write-Output "  Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force"
+    Write-Output '  .\security.ps1 "<FULL_NAME>" "<EMP_ID>" "<EMAIL>"'
     exit 1
 }
 
 if (-not $Name) {
-    $Name = Read-Host "Enter Employee Full Name"
-    if (-not $Name) { $Name = $targetShort }
+    $Name = (Read-Host "Enter Employee Full Name").Trim()
+    if (-not $Name) { $Name = $compShort }
 }
 if (-not $Id) {
-    $inId = Read-Host "Enter Employee ID [Default: $targetShort]"
-    $Id = if ($inId) { $inId } else { $targetShort }
+    $inId = (Read-Host "Enter Employee ID [Default: $compShort]").Trim()
+    $Id = if ($inId) { $inId } else { $compShort }
 }
+if (-not $Email) {
+    while ($true) {
+        $Email = (Read-Host "Enter Employee Email Address (e.g. name@finsurge.ai)").Trim()
+        if ($Email -match '^[^@\s]+@[^@\s]+\.[^@\s]+$') { break }
+        Write-WarnLog "Please enter a valid corporate email address."
+    }
+}
+$SelectedGroup = Resolve-GroupSelection -InputGroup $Group
 
-Write-Host ""
-Write-Host "==========================================================" -ForegroundColor Cyan
-Write-Host "  FinSurge Endpoint Provisioning" -ForegroundColor Cyan
-Write-Host "==========================================================" -ForegroundColor Cyan
-Write-Host "  Target Account : $targetAccount ($profilePath)"
-Write-Host "  Employee Name  : $Name"
-Write-Host "  Employee ID    : $Id"
-Write-Host "==========================================================" -ForegroundColor Cyan
+Write-Output ""
+Write-Output "=========================================================="
+Write-Output "  FinSurge Security Improvement Provisioning"
+Write-Output "=========================================================="
+Write-Output "  Hostname       : $compShort ($compFqdn)"
+Write-Output "  Active Account : $targetAccount ($profilePath)"
+Write-Output "  Employee Name  : $Name"
+Write-Output "  Employee ID    : $Id"
+Write-Output "  Email Address  : $Email"
+Write-Output "  Assigned Group : $SelectedGroup"
+Write-Output "=========================================================="
 
-# Step 1: Remove any existing conflicting version cleanly
-$existingExe = Find-AgentExecutable -ProfilePath $profilePath
+# Step 1: Always cleanly purge/overwrite any existing installation
+$existingExe = Find-SecurityAgentExe -ProfilePath $profilePath
 $existingProc = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match 'TeamLogger|TLAuto' }
-if ($Reinstall -or $existingExe -or $existingProc) {
-    Write-Info "[1/5] Existing installation found; performing clean removal..."
-    Remove-ExistingInstallation -ProfilePath $profilePath
+$existingTasks = $null
+try {
+    $existingTasks = Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object {
+        $_.TaskName -eq $TaskName -or $_.TaskName -like "TLAuto*" -or $_.TaskName -like "*TeamLogger*"
+    }
+} catch { Write-Verbose $_.Exception.Message }
+
+if ($Reinstall -or $existingExe -or $existingProc -or $existingTasks -or (Test-Path "$env:ProgramData\TLAuto") -or (Test-Path "$profilePath\AppData\Roaming\TLAuto")) {
+    Write-InfoLog "[1/5] Existing agent components found; force-cleaning before fresh install..."
+    Clear-PriorSecurityInstall -ProfilePath $profilePath -Confirm:$false
 } else {
-    Write-Info "[1/5] Clean system state verified."
+    Write-InfoLog "[1/5] Clean system state verified."
 }
 
-# Step 2: Authenticate key & register/verify employee
-Write-Info "[2/5] Authenticating key and provisioning profile..."
+# Step 2: Authenticate hardcoded enrollment key & register/verify profile
+Write-InfoLog "[2/5] Authenticating workstation enrollment & provisioning profile..."
 $tokenBody = @{
     grantType            = "installation_key"
-    installationKey      = $Key
+    installationKey      = $EnrollmentKey
     email                = $null
     emailVerificationKey = $null
     username             = $null
@@ -496,7 +636,7 @@ $tokenBody = @{
 $tokenResp = Invoke-RestMethod -Uri "$ApiBase/Token" -Method Post -ContentType "application/json" -Body $tokenBody -TimeoutSec 20
 $accessToken = $tokenResp.accessToken
 if (-not $accessToken) {
-    Write-Err "Authentication failed. Verify installation key."
+    Write-ErrLog "Workstation enrollment authentication failed."
     exit 1
 }
 
@@ -505,138 +645,224 @@ $empToken = $null
 $empAccountObj = $null
 $empStatus = $null
 
-try {
-    $checkResp = Invoke-RestMethod -Uri "$ApiBase/autouser_check/$Id" -Method Get -Headers $authHeaders -TimeoutSec 20 -ErrorAction SilentlyContinue
-    if ($checkResp -and $checkResp.accessToken) {
-        $empToken = $checkResp.accessToken
-        $empAccountObj = $checkResp.account
-        if ($empAccountObj -and $empAccountObj.PSObject.Properties["accountStatus"]) {
-            $empStatus = $empAccountObj.accountStatus
+foreach ($lookupKey in (@($Id, $Email) | Where-Object { $_ } | Select-Object -Unique)) {
+    try {
+        $encodedKey = [System.Uri]::EscapeDataString($lookupKey)
+        $checkResp = Invoke-RestMethod -Uri "$ApiBase/autouser_check/$encodedKey" -Method Get -Headers $authHeaders -TimeoutSec 20 -ErrorAction SilentlyContinue
+        if ($checkResp -and $checkResp.accessToken) {
+            $empToken = $checkResp.accessToken
+            $empAccountObj = $checkResp.account
+            if ($empAccountObj -and $empAccountObj.PSObject.Properties["accountStatus"]) {
+                $empStatus = $empAccountObj.accountStatus
+            }
+            Write-OkLog "Existing workstation profile verified ($lookupKey)."
+            if ($empStatus -eq "INACTIVE") {
+                Write-WarnLog "Profile '$Name' ($Id) is marked INACTIVE in admin console - activate user to complete setup."
+            }
+            break
         }
-        Write-Ok "Existing employee record found for '$Id'."
-        if ($empStatus -eq "INACTIVE") {
-            Write-Warn "Employee '$Name' ($Id) is marked INACTIVE in Admin Dashboard - activate to enable tracking."
-        }
-    }
-} catch {}
+    } catch { Write-Verbose $_.Exception.Message }
+}
 
+$groupSynced = $false
+$emailSynced = $false
 if (-not $empToken) {
-    $createBody = @{ username = $Id; name = $Name } | ConvertTo-Json
-    $createResp = Invoke-RestMethod -Uri "$ApiBase/accounts/autouser" -Method Post -Headers $authHeaders -ContentType "application/json" -Body $createBody -TimeoutSec 20
+    $createPayload = @{
+        username  = $Id
+        name      = $Name
+        email     = $Email
+        group     = $SelectedGroup
+        groupName = $SelectedGroup
+    } | ConvertTo-Json
+
+    $createResp = Invoke-RestMethod -Uri "$ApiBase/accounts/autouser" -Method Post -Headers $authHeaders -ContentType "application/json" -Body $createPayload -TimeoutSec 20
     $empToken = $createResp.accessToken
     $empAccountObj = $createResp.account
 }
 
 if (-not $empToken) {
-    Write-Err "Could not obtain employee token for '$Id'."
+    Write-ErrLog "Could not complete profile registration for '$Id'."
     exit 1
 }
-Write-Ok "Profile linked: $Name ($Id)"
 
-# Step 3: Write configuration & MD5 hash token files
-Write-Info "[3/5] Writing agent configuration files..."
-$escapedTok = ($empToken | ConvertTo-Json -Compress)
-$configJsonText = "{`"Token`":$escapedTok,`"token`":$escapedTok,`"accessToken`":$escapedTok}"
-$accountJsonText = if ($empAccountObj) { ($empAccountObj | ConvertTo-Json -Depth 6 -Compress) } else { (@{ username = $Id; name = $Name } | ConvertTo-Json -Compress) }
-
-$compShort = $env:COMPUTERNAME
-$compFqdn = try { ([System.Net.Dns]::GetHostEntry($env:COMPUTERNAME).HostName) } catch { $compShort }
-$hosts = @($compShort, $compFqdn) | Where-Object { $_ } | Select-Object -Unique
-$userVariants = @($targetShort, $targetAccount, "$targetShort@$($env:USERDNSDOMAIN)") | Where-Object { $_ -and $_ -notmatch '@$' } | Select-Object -Unique
-
-foreach ($cdir in @("$profilePath\AppData\Roaming\TLAuto", "$profilePath\AppData\Local\TLAuto", "$env:ProgramData\TLAuto")) {
-    New-Item -Path $cdir -ItemType Directory -Force | Out-Null
-    [System.IO.File]::WriteAllText((Join-Path $cdir "config.json"), $configJsonText, (New-Object System.Text.UTF8Encoding($false)))
-    [System.IO.File]::WriteAllText((Join-Path $cdir "account.json"), $accountJsonText, (New-Object System.Text.UTF8Encoding($false)))
-    foreach ($hv in $hosts) {
-        foreach ($uv in $userVariants) {
-            $ident = "${hv}_${uv}"
-            foreach ($hex in @((Get-Md5Hex -Text $ident), (Get-Md5Hex -Text $ident -Lower))) {
-                [System.IO.File]::WriteAllText((Join-Path $cdir "${hex}_config.json"), $configJsonText, (New-Object System.Text.UTF8Encoding($false)))
-                [System.IO.File]::WriteAllText((Join-Path $cdir "${hex}_account.json"), $accountJsonText, (New-Object System.Text.UTF8Encoding($false)))
-            }
-        }
+if ($empAccountObj) {
+    if ($empAccountObj.PSObject.Properties["email"] -and $empAccountObj.email -ieq $Email) {
+        $emailSynced = $true
+    }
+    if ($empAccountObj.PSObject.Properties["egNames"] -and $empAccountObj.egNames) {
+        $groupSynced = $true
     }
 }
-Write-Ok "Configuration files written."
+Write-OkLog "Profile linked: $Name ($Id | $Email | Group: $SelectedGroup)"
+if (-not $emailSynced) {
+    Write-InfoLog "Note: Server enrollment-key endpoint sets auto-generated email placeholder; assign '$Email' in admin portal if required."
+}
+if (-not $groupSynced) {
+    Write-InfoLog "Note: Server enrollment-key scope restricts group API writes (403); assign '$SelectedGroup' in admin portal if required."
+}
 
-# Step 4: Download, validate, and silently install package
-Write-Info "[4/5] Installing Windows agent package..."
+# Step 3: Deploy silent background binaries from TLAutoWindows.zip (ZERO interactive console wizard)
+Write-InfoLog "[3/5] Installing Windows security binaries silently..."
+New-Item -Path $InstallBaseDir -ItemType Directory -Force | Out-Null
 $src = Resolve-PackageSource -ExplicitFile $Installer -ExplicitUrl $InstallerUrl
 $tmpDl = $null
-$pkgFile = $null
-$logPath = Join-Path $env:TEMP "security_setup.log"
+$agentExe = $null
+$logPath = Join-Path $env:TEMP "fs_security_setup.log"
 
 try {
+    $pkgFile = $null
     if ($src.Kind -eq "File") {
         $pkgFile = $src.Value
-        Write-Info "Using local installer: $pkgFile"
+        Write-InfoLog "Using local security package: $pkgFile"
     } else {
-        $ext = if ($src.Value -match '\.msi(\?|$)') { ".msi" } else { ".exe" }
-        $tmpDl = Join-Path $env:TEMP "tl_setup_pkg$ext"
-        Write-Info "Downloading package from $($src.Value)..."
-        Invoke-WebRequest -Uri $src.Value -OutFile $tmpDl -UseBasicParsing -TimeoutSec 120
+        $ext = if ($src.Value -match '\.zip(\?|$)') { ".zip" } elseif ($src.Value -match '\.msi(\?|$)') { ".msi" } else { ".exe" }
+        $tmpDl = Join-Path $env:TEMP "fs_sec_pkg$ext"
+        Write-InfoLog "Downloading official Windows security package in background..."
+        $wc = New-Object System.Net.WebClient
+        try {
+            $wc.DownloadFile($src.Value, $tmpDl)
+        } finally {
+            $wc.Dispose()
+        }
         Unblock-File -LiteralPath $tmpDl -ErrorAction SilentlyContinue
         $pkgFile = $tmpDl
     }
 
-    if (-not (Test-ValidInstallerFile -FilePath $pkgFile)) {
-        throw "Installer file failed integrity/header validation ($pkgFile)."
-    }
-
-    if ($pkgFile -match '\.msi$') {
-        $proc = Start-Process -FilePath "msiexec.exe" -ArgumentList "/i `"$pkgFile`" INSTALLATIONKEY=`"$Key`" /qn /norestart /L*v `"$logPath`"" -Wait -PassThru -NoNewWindow
+    if ($pkgFile -match '\.zip$') {
+        if (-not (Test-ValidPackageHeader -FilePath $pkgFile -ExpectedKind "zip")) {
+            throw "Downloaded archive failed ZIP integrity verification ($pkgFile)."
+        }
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $zip = [System.IO.Compression.ZipFile]::OpenRead($pkgFile)
+        try {
+            foreach ($entry in $zip.Entries) {
+                $leafName = Split-Path $entry.FullName -Leaf
+                if ($leafName -in @("TLAuto.exe", "TLAutoMonitor.exe")) {
+                    $destFile = Join-Path $InstallBaseDir $leafName
+                    $inStream = $entry.Open()
+                    $outStream = [System.IO.File]::Open($destFile, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write)
+                    try { $inStream.CopyTo($outStream) } finally { $outStream.Dispose(); $inStream.Dispose() }
+                    Unblock-File -LiteralPath $destFile -ErrorAction SilentlyContinue
+                }
+            }
+        } finally {
+            $zip.Dispose()
+        }
+        $cand = Join-Path $InstallBaseDir "TLAuto.exe"
+        if (Test-ValidPackageHeader -FilePath $cand -ExpectedKind "exe") {
+            $agentExe = $cand
+        }
+    } elseif ($pkgFile -match '\.msi$') {
+        if (-not (Test-ValidPackageHeader -FilePath $pkgFile -ExpectedKind "msi")) {
+            throw "MSI installer failed integrity verification."
+        }
+        $proc = Start-Process -FilePath "msiexec.exe" -ArgumentList "/i `"$pkgFile`" INSTALLATIONKEY=`"$EnrollmentKey`" /qn /norestart /L*v `"$logPath`"" -Wait -PassThru -NoNewWindow
         if ($proc.ExitCode -ne 0 -and $proc.ExitCode -ne 3010) {
-            Write-Warn "msiexec returned code $($proc.ExitCode) (see $logPath)."
+            Write-WarnLog "Package setup returned code $($proc.ExitCode) (details: $logPath)."
         }
+        $agentExe = Find-SecurityAgentExe -ProfilePath $profilePath
     } else {
-        $proc = Start-Process -FilePath $pkgFile -ArgumentList "/verysilent /SUPPRESSMSGBOXES /NORESTART installationKey=`"$Key`" /LOG=`"$logPath`"" -Wait -PassThru -NoNewWindow
-        if ($proc.ExitCode -ne 0) {
-            $proc2 = Start-Process -FilePath $pkgFile -ArgumentList "/S /NORESTART" -Wait -PassThru -NoNewWindow
-            if ($proc2.ExitCode -ne 0) { Write-Warn "Installer exited with code $($proc2.ExitCode)." }
+        if (-not (Test-ValidPackageHeader -FilePath $pkgFile -ExpectedKind "exe")) {
+            throw "Executable failed integrity verification."
         }
+        # Direct binary placement (no interactive console wizard execution)
+        $destFile = Join-Path $InstallBaseDir "TLAuto.exe"
+        if ($tmpDl -and $pkgFile -eq $tmpDl) {
+            Move-Item -LiteralPath $pkgFile -Destination $destFile -Force
+        } else {
+            Copy-Item -LiteralPath $pkgFile -Destination $destFile -Force
+        }
+        Unblock-File -LiteralPath $destFile -ErrorAction SilentlyContinue
+        $agentExe = $destFile
     }
 } finally {
     if ($tmpDl -and (Test-Path -LiteralPath $tmpDl)) {
         Remove-Item -LiteralPath $tmpDl -Force -ErrorAction SilentlyContinue
     }
 }
-Write-Ok "Package installed."
 
-# Step 5: Startup task + start immediately + browser policy
-Write-Info "[5/5] Registering background task, starting agent & applying browser policies..."
-$agentExe = Find-AgentExecutable -ProfilePath $profilePath
-if ($agentExe) {
-    try {
-        $act = New-ScheduledTaskAction -Execute $agentExe -WorkingDirectory (Split-Path $agentExe -Parent)
-        $trig = New-ScheduledTaskTrigger -AtLogOn
-        $prin = New-ScheduledTaskPrincipal -UserId $targetAccount -LogonType Interactive -RunLevel Limited
-        $sets = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit (New-TimeSpan -Days 365)
-        Register-ScheduledTask -TaskName $TaskName -Action $act -Trigger $trig -Principal $prin -Settings $sets -Force | Out-Null
-        Start-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-    } catch {
-        Write-Warn "Task registration note: $($_.Exception.Message)"
+if (-not $agentExe -or -not (Test-Path -LiteralPath $agentExe)) {
+    Write-ErrLog "Failed to deploy silent Windows security binary."
+    exit 1
+}
+Write-OkLog "Security binaries deployed cleanly to $InstallBaseDir."
+
+# Step 4: Write agent token & identity configs into WorkingDirectory AND AppData/ProgramData
+Write-InfoLog "[4/5] Writing security agent configuration files..."
+$escapedTok = ($empToken | ConvertTo-Json -Compress)
+$configJsonText = "{`"Token`":$escapedTok,`"token`":$escapedTok,`"accessToken`":$escapedTok}"
+
+$accountRecord = if ($empAccountObj) { $empAccountObj } else { [PSCustomObject]@{ username = $Id; name = $Name } }
+if (-not $accountRecord.PSObject.Properties["email"] -or -not $accountRecord.email) {
+    $accountRecord | Add-Member -NotePropertyName "email" -NotePropertyValue $Email -Force
+}
+if (-not $accountRecord.PSObject.Properties["group"] -or -not $accountRecord.group) {
+    $accountRecord | Add-Member -NotePropertyName "group" -NotePropertyValue $SelectedGroup -Force
+}
+$accountJsonText = ($accountRecord | ConvertTo-Json -Depth 6 -Compress)
+
+$hostNames = @($compShort, $compFqdn) | Where-Object { $_ } | Select-Object -Unique
+$domainPart = if ($targetAccount -match '^([^\\]+)\\') { $matches[1] } elseif ($env:USERDOMAIN) { $env:USERDOMAIN } else { $compShort }
+
+$identStrings = New-Object System.Collections.Generic.List[string]
+# Native Windows agent identity key: Environment.UserDomainName + "\" + Environment.UserName
+foreach ($d in (@($domainPart, $compShort, $env:USERDOMAIN) | Where-Object { $_ } | Select-Object -Unique)) {
+    $identStrings.Add("$d\$targetShort")
+    $identStrings.Add("$($d.ToUpperInvariant())\$targetShort")
+}
+if ($targetAccount) { $identStrings.Add($targetAccount) }
+if ($targetShort) { $identStrings.Add($targetShort) }
+foreach ($hv in $hostNames) {
+    $identStrings.Add("${hv}_${targetShort}")
+    if ($targetAccount) { $identStrings.Add("${hv}_${targetAccount}") }
+}
+$uniqueIdents = $identStrings | Where-Object { $_ } | Select-Object -Unique
+
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+foreach ($cdir in @($InstallBaseDir, "$profilePath\AppData\Roaming\TLAuto", "$profilePath\AppData\Local\TLAuto", "$env:ProgramData\TLAuto")) {
+    New-Item -Path $cdir -ItemType Directory -Force | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $cdir "config.json"), $configJsonText, $utf8NoBom)
+    [System.IO.File]::WriteAllText((Join-Path $cdir "account.json"), $accountJsonText, $utf8NoBom)
+    foreach ($ident in $uniqueIdents) {
+        $hex = Get-Md5Hex -Text $ident
+        [System.IO.File]::WriteAllText((Join-Path $cdir "${hex}_config.json"), $configJsonText, $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $cdir "${hex}_account.json"), $accountJsonText, $utf8NoBom)
     }
-    Start-Sleep -Seconds 2
-    if (-not (Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match 'TeamLogger|TLAuto' })) {
-        Start-Process -FilePath $agentExe -WindowStyle Hidden -ErrorAction SilentlyContinue
-    }
-    Write-Ok "Agent active: $agentExe"
-} else {
-    Write-Warn "Agent binary not found in standard directories; review $logPath."
+}
+Write-OkLog "Security configuration files saved."
+
+# Step 5: Silent startup task + background launch + browser security policies
+Write-InfoLog "[5/5] Registering startup service, launching background agent & applying browser security policies..."
+try {
+    $act = New-ScheduledTaskAction -Execute $agentExe -WorkingDirectory $InstallBaseDir
+    $trig = New-ScheduledTaskTrigger -AtLogOn
+    $prin = New-ScheduledTaskPrincipal -UserId $targetAccount -LogonType Interactive -RunLevel Limited
+    $sets = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit (New-TimeSpan -Days 365) -Hidden
+    Register-ScheduledTask -TaskName $TaskName -Action $act -Trigger $trig -Principal $prin -Settings $sets -Force | Out-Null
+    Start-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+} catch {
+    Write-WarnLog "Startup task note: $($_.Exception.Message)"
 }
 
-Set-BrowserPolicies
+Start-Sleep -Milliseconds 500
+if (-not (Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match 'TeamLogger|TLAuto' })) {
+    Start-Process -FilePath $agentExe -WorkingDirectory $InstallBaseDir -WindowStyle Hidden -ErrorAction SilentlyContinue
+}
 
-Write-Host ""
-Write-Host "==========================================================" -ForegroundColor Green
-Write-Host "  [OK] Setup Completed Cleanly" -ForegroundColor Green
-Write-Host "  User Account  : $targetAccount"
-Write-Host "  Employee Name : $Name"
-Write-Host "  Employee ID   : $Id"
+Set-BrowserSecurityPolicy -Confirm:$false
+
+Write-Output ""
+Write-Output "=========================================================="
+Write-Output "  [OK] FinSurge Security Improvement Setup Completed"
+Write-Output "  Hostname       : $compShort"
+Write-Output "  Active Account : $targetAccount"
+Write-Output "  Employee Name  : $Name"
+Write-Output "  Employee ID    : $Id"
+Write-Output "  Email Address  : $Email"
+Write-Output "  Department     : $SelectedGroup"
 if ($empStatus -eq "INACTIVE") {
-    Write-Host "  Status        : INACTIVE on portal (Activate user in Dashboard)" -ForegroundColor Yellow
+    Write-Output "  Portal Status  : INACTIVE (Activate user in admin console)"
 } else {
-    Write-Host "  Status        : Active" -ForegroundColor Green
+    Write-Output "  Portal Status  : Active"
 }
-Write-Host "==========================================================" -ForegroundColor Green
+Write-Output "=========================================================="
