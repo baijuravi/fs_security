@@ -1,4 +1,6 @@
 Powershell as admin:
 
+Copy the path from Downloads path to powershell ...
+
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
-.\security.ps1 "Baiju Ravi" "EMP001" "baiju.ravi"
+.\security.ps1 "Baiju Ravi" "FSIND0603" -Reinstall
